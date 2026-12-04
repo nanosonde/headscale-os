@@ -1,0 +1,668 @@
+#!/bin/sh /etc/rc.common
+# Mount the persistent data disk and apply settings stored on it.
+#
+# Runs after uci-defaults/sysctl/log and before firewall, dropbear and network,
+# so that SSH keys, firewall allow-lists and network overrides from the data
+# disk are in place before those services start.
+#
+# Fail closed: if the disk is missing or broken, /var/run/headscale-os/data-ok is
+# not created and headscale refuses to start.
+#
+# Kernel command line options:
+#   headscale-os.datalabel=LABEL   filesystem label to look for (default HEADSCALE_DATA)
+#   headscale-os.datawait=SECONDS  how long to wait for the disk (default 20)
+
+START=13
+STOP=95
+
+. /lib/functions/headscale-os.sh
+
+DATA=/data
+STATE_DIR=/var/run/headscale-os
+STATUS_FILE=$STATE_DIR/status
+HS_UID=900
+HS_GID=900
+
+cmdline_opt() {
+	local opt
+	for opt in $(cat /proc/cmdline); do
+		case "$opt" in
+			"$1="*) echo "${opt#*=}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+msg() {
+	logger -t headscale-os-data -p "daemon.$1" "$2"
+	echo "headscale-os: $2" > /dev/console
+}
+
+fail() {
+	msg crit "FAIL-CLOSED: $1 - headscale will not be started"
+	echo "FAIL: $1" > "$STATUS_FILE"
+	return 1
+}
+
+find_data_dev() {
+	local label="$1" wait="$2" devs n i=0
+	while :; do
+		devs="$(blkid -t "LABEL=$label" -o device 2>/dev/null)"
+		n=$(echo "$devs" | grep -c .)
+		[ "$n" -ge 1 ] && break
+		[ "$i" -ge "$wait" ] && return 1
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ "$n" -gt 1 ]; then
+		msg err "multiple filesystems labelled '$label': $(echo $devs)"
+		return 2
+	fi
+	echo "$devs"
+}
+
+seed_file() {
+	# seed_file <template> <target> <mode>
+	[ -e "$2" ] && return 0
+	cp "$1" "$2" && chmod "$3" "$2"
+	msg notice "seeded $2 from template"
+}
+
+apply_ssh() {
+	local kt key
+	mkdir -p "$DATA/ssh" /etc/dropbear
+	chmod 0700 "$DATA/ssh"
+
+	# persistent host keys, so the server identity survives reboots
+	for kt in ed25519 ecdsa rsa; do
+		key="$DATA/ssh/dropbear_${kt}_host_key"
+		if [ ! -s "$key" ]; then
+			dropbearkey -t "$kt" -f "$key" >/dev/null 2>&1 || { rm -f "$key"; continue; }
+		fi
+		cp "$key" "/etc/dropbear/dropbear_${kt}_host_key"
+		chmod 0600 "/etc/dropbear/dropbear_${kt}_host_key"
+	done
+
+	if [ -s "$DATA/ssh/authorized_keys" ]; then
+		cp "$DATA/ssh/authorized_keys" /etc/dropbear/authorized_keys
+		chmod 0600 /etc/dropbear/authorized_keys
+	else
+		msg warn "no $DATA/ssh/authorized_keys - SSH login is impossible"
+	fi
+}
+
+apply_conf() {
+	# Simple settings from /data/etc/headscale-os.conf (shell variable syntax).
+	# SSH, remote syslog and WireGuard are OFF unless switched on explicitly:
+	#   SSH_ENABLE="1"                             SSH on (default off)
+	#   SSH_ALLOW_FROM="192.0.2.0/24 2001:db8::/32"  sources allowed on the uplink
+	#                                              ("any" or unset = everywhere,
+	#                                              "none" = uplink closed); new
+	#                                              connections are rate limited
+	#                                              per source (nftables.d includes)
+	#   LOG_ENABLE="1"                             remote syslog on (default off)
+	#   LOG_IP="192.0.2.20"  LOG_PORT="514"  LOG_PROTO="udp"
+	#   WG_ENABLE="1"                              WireGuard tunnel on (default off)
+	#   WG_ADDRESS, WG_PEER_PUBLIC_KEY, WG_PEER_ENDPOINT, WG_PEER_ALLOWED_IPS,
+	#   WG_KEEPALIVE, WG_SSH_ALLOW_FROM            (see apply_wireguard)
+	#   NET_DEVICE="eth1"                          uplink device
+	#   NET_IPV4, NET_IPV4_GATEWAY, NET_IPV6,
+	#   NET_IPV6_GATEWAY, NET_DNS                  static uplink addresses (see apply_net)
+	#   KEYMAP="de-latin1-nodeadkeys"              console keyboard layout
+	local conf="$DATA/etc/headscale-os.conf" ssh_on=0 log_on=0 wg_on=0
+	local allow netdev keymap cidr wg_ssh="" ssh_info
+	if [ -f "$conf" ]; then
+		switch_on SSH_ENABLE && ssh_on=1
+		switch_on LOG_ENABLE && log_on=1
+		switch_on WG_ENABLE && wg_on=1
+		allow="$(conf_get SSH_ALLOW_FROM)"
+		netdev="$(conf_get NET_DEVICE)"
+		keymap="$(conf_get KEYMAP)"
+	fi
+
+	# headscale-os-keymap resolves the precedence (kernel command line first)
+	[ -n "$keymap" ] && /etc/init.d/headscale-os-keymap start
+
+	if [ -n "$netdev" ]; then
+		uci set network.wan.device="$netdev"
+		uci set network.wan6.device="$netdev"
+		uci commit network
+	fi
+	[ -f "$conf" ] && apply_net
+
+	# --- SSH on the uplink: open with SSH_ENABLE=1, unless SSH_ALLOW_FROM=none ---
+	# Unset means "any": the user narrows it or switches SSH off afterwards.
+	# /usr/share/nftables.d limits new connections per source in any case.
+	uci -q delete firewall.ssh.src_ip
+	uci set firewall.ssh.enabled='0'
+	ssh_info=""
+	if [ "$ssh_on" = 1 ]; then
+		case "$allow" in
+			none) ;;
+			""|any)
+				uci set firewall.ssh.enabled='1'
+				ssh_info="uplink from anywhere"
+				;;
+			*)
+				if valid_src_list "$allow"; then
+					for cidr in $allow; do
+						uci add_list firewall.ssh.src_ip="$cidr"
+					done
+					uci set firewall.ssh.enabled='1'
+					ssh_info="uplink from $allow"
+				else
+					msg err "invalid SSH_ALLOW_FROM '$allow' - SSH closed on the uplink"
+				fi
+				;;
+		esac
+	elif [ -n "$allow" ]; then
+		msg notice "SSH_ALLOW_FROM is set, but SSH_ENABLE is not 1 - ignored"
+	fi
+	uci commit firewall
+
+	# --- remote syslog: off unless LOG_ENABLE=1 (also over a system override) ---
+	if [ "$log_on" = 1 ]; then
+		apply_remote_log "$(conf_get LOG_IP)" "$(conf_get LOG_PORT)" "$(conf_get LOG_PROTO)"
+	else
+		[ -f "$conf" ] && [ -n "$(conf_get LOG_IP)$(conf_get LOG_PORT)$(conf_get LOG_PROTO)" ] \
+			&& msg notice "LOG_* settings are set, but LOG_ENABLE is not 1 - remote syslog off"
+		uci -q delete system.@system[0].log_ip
+		uci commit system
+	fi
+
+	# --- WireGuard: off unless WG_ENABLE=1 ---
+	rm -f "$STATE_DIR/wireguard"
+	uci -q delete firewall.ssh_wg
+	if [ "$wg_on" = 1 ]; then
+		apply_wireguard "$ssh_on" && wg_ssh="$(uci -q get firewall.ssh_wg.name)"
+	elif [ -f "$conf" ] && [ -n "$(conf_get WG_ADDRESS)$(conf_get WG_PEER_PUBLIC_KEY)$(conf_get WG_PEER_ENDPOINT)" ]; then
+		msg notice "WG_* settings are set, but WG_ENABLE is not 1 - no WireGuard tunnel"
+	fi
+	[ -f "$conf" ] && apply_tunnel_only "$(conf_get WG_PEER_ALLOWED_IPS)"
+	uci commit firewall
+	if [ -n "$wg_ssh" ]; then
+		local wgsrc
+		wgsrc="$(uci -q get firewall.ssh_wg.src_ip)"
+		ssh_info="${ssh_info:+$ssh_info, }WireGuard tunnel from ${wgsrc:-any tunnel source}"
+	fi
+
+	apply_console_root
+
+	# --- dropbear runs only when SSH is enabled and reachable somewhere ---
+	if [ "$ssh_on" = 1 ] && [ -n "$ssh_info" ]; then
+		uci set dropbear.main.enable='1'
+		echo "on: $ssh_info" > "$STATE_DIR/ssh"
+		msg notice "SSH on: $ssh_info"
+	else
+		uci set dropbear.main.enable='0'
+		if [ "$ssh_on" = 1 ]; then
+			echo "off: SSH_ENABLE=1, but no source is allowed (SSH_ALLOW_FROM=none or invalid, no WG_SSH_ALLOW_FROM)" > "$STATE_DIR/ssh"
+			msg warn "SSH_ENABLE=1, but no source is allowed - SSH stays off"
+		else
+			echo "off (SSH_ENABLE is not 1)" > "$STATE_DIR/ssh"
+			msg notice "SSH off (SSH_ENABLE is not 1)"
+		fi
+	fi
+	uci commit dropbear
+}
+
+apply_console_root() {
+	# The console menu's "root shell" needs no password: whoever has the
+	# console can edit the kernel command line anyway (see README, Console).
+	# Root has no usable password, so SSH stays key-only (dropbear also has
+	# PasswordAuth=0, RootPasswordAuth=0).
+	sed -i 's|^root:[^:]*:|root:*:|' /etc/shadow
+}
+
+apply_tunnel_only() {
+	# apply_tunnel_only <WG_PEER_ALLOWED_IPS>: the tunnel's prefixes are never
+	# reached over the uplink. Without the tunnel (WG_ENABLE off, invalid WG_*
+	# settings) traffic to them would follow the default route in plain text,
+	# e.g. syslog to LOG_IP="10.99.0.1". Applies whenever the prefixes are
+	# set, whatever WG_ENABLE says. Replies to inbound uplink connections
+	# (established) are not affected.
+	local allowed="$1" c r
+	uci -q delete firewall.wg_only
+	uci -q delete firewall.wg_only6
+	[ -n "$allowed" ] || return 0
+	if ! valid_cidr_list "$allowed"; then
+		msg err "WG_PEER_ALLOWED_IPS '$allowed' is invalid - traffic to it can't be kept off the uplink"
+		return 0
+	fi
+	# one rule per address family
+	for c in $allowed; do
+		case "$c" in *:*) r=wg_only6 ;; *) r=wg_only ;; esac
+		if [ -z "$(uci -q get "firewall.$r")" ]; then
+			uci set "firewall.$r=rule"
+			uci set "firewall.$r.name=Tunnel-Only-Prefixes"
+			uci set "firewall.$r.dest=wan"
+			uci set "firewall.$r.proto=all"
+			uci set "firewall.$r.target=REJECT"
+		fi
+		uci add_list "firewall.$r.dest_ip=$c"
+	done
+	case "$(cat "$STATE_DIR/wireguard" 2>/dev/null)" in
+		configured*) ;;
+		*) msg warn "WireGuard tunnel not active: traffic to $allowed is blocked, not sent over the uplink" ;;
+	esac
+}
+
+switch_on() {
+	# switch_on <VAR>: true if VAR="1" in headscale-os.conf; "0" or unset = off
+	local v
+	v="$(conf_get "$1")"
+	case "$v" in
+		1) return 0 ;;
+		""|0) return 1 ;;
+	esac
+	msg err "$1='$v' is not 0 or 1 - treated as 0 (off)"
+	return 1
+}
+
+valid_src_list() {
+	# valid_src_list <list>: space separated IPv4/IPv6 addresses or prefixes
+	local c
+	[ -n "$1" ] || return 1
+	for c in $1; do
+		case "$c" in
+			*[!0-9A-Fa-f.:/]*|*/*/*|/*|*/) return 1 ;;
+		esac
+		case "$c" in */*) case "${c#*/}" in *[!0-9]*) return 1 ;; esac ;; esac
+	done
+}
+
+valid_ipv4() {
+	# valid_ipv4 <addr>: dotted quad, every octet 0-255
+	local IFS=. o n=0
+	case "$1" in *[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+	for o in $1; do
+		[ "${#o}" -le 3 ] && [ "$o" -le 255 ] || return 1
+		n=$((n + 1))
+	done
+	[ "$n" -eq 4 ]
+}
+
+valid_ipv6() {
+	# valid_ipv6 <addr>: hex groups separated by ':', at most one '::'
+	local IFS=: g n=0
+	case "$1" in
+		*:*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in *[!0-9A-Fa-f:]*|*:::*|*::*::*|:[!:]*|*[!:]:) return 1 ;; esac
+	for g in $1; do
+		[ "${#g}" -le 4 ] || return 1
+		[ -n "$g" ] && n=$((n + 1))
+	done
+	case "$1" in
+		*::*) [ "$n" -le 7 ] ;;
+		*) [ "$n" -eq 8 ] ;;
+	esac
+}
+
+valid_prefix() {
+	# valid_prefix <4|6> <addr/len>: one address of that family with a prefix length
+	local len="${2#*/}" max=32
+	[ "$1" = 6 ] && max=128
+	case "$2" in */*/*|*/) return 1 ;; */*) ;; *) return 1 ;; esac
+	case "$len" in *[!0-9]*) return 1 ;; esac
+	[ "$len" -ge 1 ] && [ "$len" -le "$max" ] || return 1
+	"valid_ipv$1" "${2%/*}"
+}
+
+valid_addr_list() {
+	# valid_addr_list <4|6> <list>: IPv4: exactly one address/len;
+	# IPv6: one or more address/len, separated by spaces, no duplicates
+	local fam="$1" a n=0 seen=" "
+	for a in $2; do
+		valid_prefix "$fam" "$a" || return 1
+		case "$seen" in *" ${a%/*} "*) return 1 ;; esac
+		seen="$seen${a%/*} "
+		n=$((n + 1))
+	done
+	[ "$n" -ge 1 ] && { [ "$fam" = 6 ] || [ "$n" -eq 1 ]; }
+}
+
+apply_net() {
+	# Static uplink addresses: interface wan (IPv4) and wan6 (IPv6). An unset
+	# family stays on DHCP / DHCPv6 (+ SLAAC). An invalid setting is reported
+	# and that family stays on DHCP, so a typo doesn't take the box offline
+	# where DHCP would have worked.
+	#   NET_IPV4="192.0.2.10/24"         NET_IPV4_GATEWAY="192.0.2.1"
+	#   NET_IPV6="2001:db8::10/64 fd00::10/64"  NET_IPV6_GATEWAY="2001:db8::1"
+	#                                    (IPv6: several addresses, e.g. GUA + ULA)
+	#   NET_DNS="192.0.2.1 2001:db8::1"  replaces the DNS servers from DHCP/DHCPv6;
+	#                                    IPv4 servers go on wan, IPv6 on wan6
+	local v4 gw4 v6 gw6 dns d fam iface addr gw dhcp info=""
+	v4="$(conf_get NET_IPV4)"
+	gw4="$(conf_get NET_IPV4_GATEWAY)"
+	v6="$(conf_get NET_IPV6)"
+	gw6="$(conf_get NET_IPV6_GATEWAY)"
+	dns="$(conf_get NET_DNS)"
+	[ -n "$v4$gw4$v6$gw6$dns" ] || return 0
+
+	for d in $dns; do
+		valid_ipv4 "$d" || valid_ipv6 "$d" || {
+			msg err "NET_DNS '$dns' is invalid (addresses only, no prefixes) - ignored"
+			dns=""
+			break
+		}
+	done
+
+	for fam in 4 6; do
+		if [ "$fam" = 4 ]; then
+			iface=wan addr="$v4" gw="$gw4" dhcp=DHCP
+		else
+			iface=wan6 addr="$v6" gw="$gw6" dhcp=DHCPv6
+		fi
+		if [ -z "$addr" ]; then
+			[ -n "$gw" ] && msg notice "NET_IPV${fam}_GATEWAY is set, but NET_IPV$fam is not - ignored"
+			continue
+		fi
+		if [ "$(uci -q get "network.$iface")" != interface ]; then
+			msg err "NET_IPV$fam needs interface '$iface' in /etc/config/network - ignored"
+			continue
+		fi
+		if ! valid_addr_list "$fam" "$addr"; then
+			if [ "$fam" = 4 ]; then
+				msg err "NET_IPV4 '$addr' must be one address with prefix length - $iface stays on DHCP"
+			else
+				msg err "NET_IPV6 '$addr' must be addresses with prefix length, separated by spaces - $iface stays on DHCPv6"
+			fi
+			continue
+		fi
+		if [ -n "$gw" ] && ! "valid_ipv$fam" "$gw"; then
+			msg err "NET_IPV${fam}_GATEWAY '$gw' is invalid - $iface stays on $dhcp"
+			continue
+		fi
+		uci set "network.$iface.proto=static"
+		for d in ipaddr netmask gateway ip6addr ip6gw ip6prefix; do
+			uci -q delete "network.$iface.$d"
+		done
+		if [ "$fam" = 4 ]; then
+			uci set "network.$iface.ipaddr=$addr"
+			[ -n "$gw" ] && uci set "network.$iface.gateway=$gw"
+		else
+			for d in $addr; do
+				uci add_list "network.$iface.ip6addr=$d"
+			done
+			[ -n "$gw" ] && uci set "network.$iface.ip6gw=$gw"
+		fi
+		[ -n "$gw" ] || msg warn "NET_IPV$fam without NET_IPV${fam}_GATEWAY - no IPv$fam default route"
+		info="${info:+$info, }IPv$fam $addr${gw:+ via $gw}"
+	done
+
+	if [ -n "$dns" ]; then
+		for iface in wan wan6; do
+			[ "$(uci -q get "network.$iface")" = interface ] || continue
+			uci -q delete "network.$iface.dns"
+			uci set "network.$iface.peerdns=0"
+		done
+		for d in $dns; do
+			case "$d" in *:*) iface=wan6 ;; *) iface=wan ;; esac
+			if [ "$(uci -q get "network.$iface")" = interface ]; then
+				uci add_list "network.$iface.dns=$d"
+			else
+				msg err "NET_DNS: no interface '$iface' for $d - ignored"
+			fi
+		done
+		info="${info:+$info, }DNS $dns"
+	elif [ "$(uci -q get network.wan.proto)" = static ] && [ "$(uci -q get network.wan6.proto)" != dhcpv6 ]; then
+		msg warn "static uplink without NET_DNS - no DNS server unless /etc/config/network sets one"
+	fi
+	uci commit network
+	[ -n "$info" ] && msg notice "uplink: $info"
+}
+
+wg_fail() {
+	msg err "WireGuard: $1 - tunnel not configured"
+	echo "not configured: $1" > "$STATE_DIR/wireguard"
+	return 0
+}
+
+valid_cidr_list() {
+	# valid_cidr_list <list>: space separated IPv4/IPv6 prefixes, no /0
+	local c
+	[ -n "$1" ] || return 1
+	for c in $1; do
+		case "$c" in
+			*[!0-9A-Fa-f.:/]*|*/*/*|/*|*/|*/0) return 1 ;;
+			*/*) ;;
+			*) return 1 ;;
+		esac
+		case "${c#*/}" in *[!0-9]*) return 1 ;; esac
+	done
+}
+
+apply_wireguard() {
+	# Optional outbound WireGuard tunnel to one peer (e.g. a log collector).
+	# The box only connects out: no port is opened in the uplink firewall,
+	# and the tunnel's firewall zone drops all new inbound connections.
+	#   WG_ADDRESS="10.99.0.2/32"                  this box's tunnel address(es)
+	#   WG_PEER_PUBLIC_KEY="base64="               the peer's public key
+	#   WG_PEER_ENDPOINT="host:port"               host, host:port or [v6]:port (port 51820)
+	#   WG_PEER_ALLOWED_IPS="10.99.0.1/32"         addresses reached through the tunnel
+	#   WG_KEEPALIVE="25"                          seconds, 0 = off (default 25)
+	#   WG_SSH_ALLOW_FROM="10.99.0.1/32"           tunnel sources allowed to SSH, only
+	#                                              with SSH_ENABLE=1 ("any" = every
+	#                                              tunnel source; default: none)
+	# $1: 1 if SSH_ENABLE=1. Returns 1 if the tunnel is not configured.
+	# Keys: $DATA/wireguard/private.key (generated if missing), public.key,
+	# and optionally preshared.key.
+	local ssh_on="$1" addr pub endpoint allowed keepalive ssh host port dir="$DATA/wireguard" priv psk c sshinfo=""
+	addr="$(conf_get WG_ADDRESS)"
+	pub="$(conf_get WG_PEER_PUBLIC_KEY)"
+	endpoint="$(conf_get WG_PEER_ENDPOINT)"
+	allowed="$(conf_get WG_PEER_ALLOWED_IPS)"
+	keepalive="$(conf_get WG_KEEPALIVE)"
+	ssh="$(conf_get WG_SSH_ALLOW_FROM)"
+	[ -n "$addr$pub$endpoint$allowed" ] || { wg_fail "WG_ENABLE=1, but WG_ADDRESS, WG_PEER_* are missing"; return 1; }
+
+	valid_cidr_list "$addr" || { wg_fail "WG_ADDRESS '$addr' must be one or more prefixes like 10.99.0.2/32"; return 1; }
+	case "$pub" in
+		*[!A-Za-z0-9+/=]*) wg_fail "WG_PEER_PUBLIC_KEY is not a WireGuard key"; return 1 ;;
+	esac
+	[ "${#pub}" -eq 44 ] && [ "${pub%=}" != "$pub" ] \
+		|| { wg_fail "WG_PEER_PUBLIC_KEY is not a WireGuard key (44 characters, ending in =)"; return 1; }
+	case "$endpoint" in
+		"") wg_fail "WG_PEER_ENDPOINT is missing"; return 1 ;;
+		\[*\]:*) host="${endpoint%%]*}"; host="${host#[}"; port="${endpoint##*]:}" ;;
+		\[*\]) host="${endpoint#[}"; host="${host%]}"; port=51820 ;;
+		*:*:*) host="$endpoint"; port=51820 ;;    # bare IPv6 address
+		*:*) host="${endpoint%:*}"; port="${endpoint##*:}" ;;
+		*) host="$endpoint"; port=51820 ;;
+	esac
+	case "$host" in
+		""|-*|*[!0-9A-Za-z.:-]*) wg_fail "invalid host in WG_PEER_ENDPOINT '$endpoint'"; return 1 ;;
+	esac
+	case "$port" in
+		""|*[!0-9]*) wg_fail "invalid port in WG_PEER_ENDPOINT '$endpoint'"; return 1 ;;
+	esac
+	[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { wg_fail "invalid port in WG_PEER_ENDPOINT '$endpoint'"; return 1; }
+	valid_cidr_list "$allowed" \
+		|| { wg_fail "WG_PEER_ALLOWED_IPS '$allowed' must be prefixes like 10.99.0.1/32 (no /0: this is not a router)"; return 1; }
+	case "${keepalive:-25}" in
+		*[!0-9]*) wg_fail "WG_KEEPALIVE '$keepalive' must be a number of seconds"; return 1 ;;
+	esac
+	command -v wg >/dev/null || { wg_fail "wg tool missing from the image"; return 1; }
+
+	mkdir -p "$dir"
+	chmod 0700 "$dir"
+	if [ ! -s "$dir/private.key" ]; then
+		(umask 077; wg genkey > "$dir/private.key") || { rm -f "$dir/private.key"; wg_fail "key generation failed"; return 1; }
+		msg notice "WireGuard: generated $dir/private.key"
+	fi
+	chmod 0600 "$dir/private.key"
+	priv="$(cat "$dir/private.key")"
+	wg pubkey < "$dir/private.key" > "$dir/public.key" 2>/dev/null \
+		|| { wg_fail "$dir/private.key is not a valid WireGuard key"; return 1; }
+	psk=""
+	[ -s "$dir/preshared.key" ] && psk="$(cat "$dir/preshared.key")"
+
+	uci -q delete network.wg0
+	while uci -q delete network.@wireguard_wg0[0]; do :; done
+	uci set network.wg0=interface
+	uci set network.wg0.proto='wireguard'
+	uci set network.wg0.private_key="$priv"
+	for c in $addr; do uci add_list network.wg0.addresses="$c"; done
+	uci add network wireguard_wg0 >/dev/null
+	uci set network.@wireguard_wg0[-1].description='headscale-os peer'
+	uci set network.@wireguard_wg0[-1].public_key="$pub"
+	[ -n "$psk" ] && uci set network.@wireguard_wg0[-1].preshared_key="$psk"
+	uci set network.@wireguard_wg0[-1].endpoint_host="$host"
+	uci set network.@wireguard_wg0[-1].endpoint_port="$port"
+	for c in $allowed; do uci add_list network.@wireguard_wg0[-1].allowed_ips="$c"; done
+	uci set network.@wireguard_wg0[-1].route_allowed_ips='1'
+	[ "${keepalive:-25}" -gt 0 ] && uci set network.@wireguard_wg0[-1].persistent_keepalive="${keepalive:-25}"
+	uci commit network
+	# the private key is in there; only root may read it
+	chmod 0600 /etc/config/network
+
+	uci -q delete firewall.wg
+	uci set firewall.wg=zone
+	uci set firewall.wg.name='wg'
+	uci add_list firewall.wg.network='wg0'
+	uci set firewall.wg.input='DROP'
+	uci set firewall.wg.output='ACCEPT'
+	uci set firewall.wg.forward='DROP'
+
+	# SSH over the tunnel: only from WG_SSH_ALLOW_FROM. WireGuard itself only
+	# accepts sources inside WG_PEER_ALLOWED_IPS from the peer.
+	if [ -n "$ssh" ] && [ "$ssh_on" != 1 ]; then
+		msg notice "WG_SSH_ALLOW_FROM is set, but SSH_ENABLE is not 1 - ignored"
+	elif [ -n "$ssh" ]; then
+		if [ "$ssh" != any ] && ! valid_src_list "$ssh"; then
+			msg err "WireGuard: invalid WG_SSH_ALLOW_FROM '$ssh' - no SSH over the tunnel"
+		else
+			uci set firewall.ssh_wg=rule
+			uci set firewall.ssh_wg.name='Allow-SSH-WireGuard'
+			uci set firewall.ssh_wg.src='wg'
+			uci set firewall.ssh_wg.proto='tcp'
+			uci set firewall.ssh_wg.dest_port='22'
+			[ "$ssh" != any ] && for c in $ssh; do uci add_list firewall.ssh_wg.src_ip="$c"; done
+			uci set firewall.ssh_wg.target='ACCEPT'
+			sshinfo=", SSH from $ssh"
+		fi
+	fi
+	uci commit firewall
+
+	case "$host" in *:*) host="[$host]" ;; esac
+	echo "configured: peer $host:$port$sshinfo, public key $(cat "$dir/public.key")" > "$STATE_DIR/wireguard"
+	msg notice "WireGuard: tunnel to $host:$port$sshinfo, this box's public key: $(cat "$dir/public.key")"
+	return 0
+}
+
+conf_get() {
+	# conf_get <VAR>: value of VAR in headscale-os.conf (sourced in a subshell)
+	(eval "$1="; . "$DATA/etc/headscale-os.conf" >/dev/null 2>&1; eval "echo \"\$$1\"")
+}
+
+apply_remote_log() {
+	# apply_remote_log <ip> <port> <proto>: only the log_* options of
+	# /etc/config/system are set; everything else in that file is left alone.
+	local ip="$1" port="$2" proto="$3"
+	[ -n "$ip$port$proto" ] || return 0
+	if [ -z "$ip" ]; then
+		msg warn "LOG_PORT/LOG_PROTO set without LOG_IP - remote syslog not configured"
+		return 0
+	fi
+	case "$ip" in
+		*[!0-9A-Za-z.:-]*|-*)
+			msg err "invalid LOG_IP '$ip' - remote syslog not configured"; return 0 ;;
+	esac
+	case "$port" in
+		"") port=514 ;;
+		*[!0-9]*) msg err "invalid LOG_PORT '$port' - remote syslog not configured"; return 0 ;;
+	esac
+	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+		msg err "invalid LOG_PORT '$port' - remote syslog not configured"; return 0
+	fi
+	case "$proto" in
+		"") proto=udp ;;
+		udp|tcp) ;;
+		*) msg err "invalid LOG_PROTO '$proto' (udp or tcp) - remote syslog not configured"; return 0 ;;
+	esac
+	uci set system.@system[0].log_ip="$ip"
+	uci set system.@system[0].log_port="$port"
+	uci set system.@system[0].log_proto="$proto"
+	uci set system.@system[0].log_remote='1'
+	uci commit system
+	msg notice "remote syslog: $proto to $ip port $port (unencrypted)"
+}
+
+apply_console_login() {
+	# headscale-os's login.sh ignores ttylogin, but keep OpenWrt's setting fixed
+	# ('1'), also when a /data/etc/config/system override omits it, so that
+	# OpenWrt's own login path never changes behaviour behind our back.
+	uci set system.@system[0].ttylogin='1'
+	uci commit system
+}
+
+apply_config_overrides() {
+	# Expert mode: whole UCI files in /data/etc/config/ replace the defaults.
+	local f
+	for f in "$DATA"/etc/config/*; do
+		[ -f "$f" ] || continue
+		cp "$f" "/etc/config/${f##*/}"
+		msg notice "applied UCI override /etc/config/${f##*/}"
+	done
+}
+
+start() {
+	local label wait dev rc
+
+	mkdir -p "$STATE_DIR" "$DATA"
+	rm -f "$STATE_DIR/data-ok"
+	echo "starting" > "$STATUS_FILE"
+
+	apply_console_login
+
+	label="$(cmdline_opt headscale-os.datalabel)" || label=HEADSCALE_DATA
+	wait="$(cmdline_opt headscale-os.datawait)" || wait=20
+
+	dev="$(find_data_dev "$label" "$wait")"
+	rc=$?
+	[ $rc -eq 1 ] && { fail "no filesystem labelled '$label' found"; return 1; }
+	[ $rc -ne 0 ] && { fail "ambiguous data disk (label '$label' found more than once)"; return 1; }
+
+	e2fsck -p "$dev" >/dev/null 2>&1
+	rc=$?
+	[ $rc -ge 4 ] && { fail "e2fsck reported errors on $dev (exit $rc), run 'e2fsck $dev' manually"; return 1; }
+
+	mount -t ext4 -o nodev,nosuid,noexec,noatime "$dev" "$DATA" \
+		|| { fail "mounting $dev on $DATA failed"; return 1; }
+
+	mkdir -p "$DATA/headscale" "$DATA/headscale/acme" "$DATA/etc"
+	seed_file /etc/headscale/config.template.yaml "$DATA/headscale/config.yaml" 0640
+	# all settings commented out: same behaviour as no file, but lists every option
+	seed_file /etc/headscale-os/headscale-os.conf.template "$DATA/etc/headscale-os.conf" 0600
+	# In database mode (the default) the headscale init script imports the
+	# initial policy into the database; a policy file is only needed in file mode.
+	if [ "$(headscale_os_policy_mode "$DATA/headscale/config.yaml")" = file ]; then
+		seed_file "$HEADSCALE_OS_POLICY_TEMPLATE" "$DATA/headscale/policy.hujson" 0640
+	fi
+	chown -R "$HS_UID:$HS_GID" "$DATA/headscale"
+	chmod 0750 "$DATA/headscale"
+
+	# headscale CLI looks for /etc/headscale/config.yaml by default
+	ln -sf "$DATA/headscale/config.yaml" /etc/headscale/config.yaml
+
+	apply_config_overrides
+	apply_console_login
+	apply_ssh
+	apply_conf
+	# system (START=10) and log (START=12) ran before the data disk was mounted:
+	# apply hostname/timezone and log settings from the overrides and LOG_*.
+	/etc/init.d/system reload
+	/etc/init.d/log reload
+
+	touch "$STATE_DIR/data-ok"
+	echo "OK: $dev mounted on $DATA" > "$STATUS_FILE"
+	msg notice "data disk $dev (label $label) mounted on $DATA"
+}
+
+stop() {
+	grep -q " $DATA " /proc/mounts || return 0
+	sync
+	umount "$DATA" || umount -l "$DATA"
+}

@@ -1,0 +1,109 @@
+#!/bin/sh /etc/rc.common
+# headscale control server, run unprivileged inside a procd ujail.
+
+START=99
+STOP=10
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+PROG=/usr/bin/headscale
+CONFIG=$HEADSCALE_OS_HS_CONFIG
+STATE_DIR=/var/run/headscale-os
+
+refuse() {
+	logger -t headscale -p daemon.crit "NOT started: $1"
+	echo "headscale-os: headscale NOT started: $1" > /dev/console
+	echo "headscale NOT started: $1" > "$STATE_DIR/headscale-status"
+	return 1
+}
+
+# policy.mode database: the ACL policy lives in headscale's database and is
+# managed with `headscale policy set` or the API. If the database has no policy
+# yet (new data disk), import policy.hujson from the data disk, or the built-in
+# default, BEFORE headscale starts, so it never runs without a policy.
+prepare_policy_db() {
+	local out rc src
+
+	# already running: its database is initialised, and offline access is unsafe
+	pidof headscale >/dev/null && return 0
+
+	out="$(headscale_os_policy_in_db)"
+	rc=$?
+	if [ $rc -eq 0 ]; then
+		[ -f "$HEADSCALE_OS_POLICY_FILE" ] && logger -t headscale -p daemon.warn \
+			"$HEADSCALE_OS_POLICY_FILE is ignored: the policy is stored in the database (use headscale policy get/set)"
+		return 0
+	fi
+	[ $rc -eq 1 ] || { refuse "cannot read the ACL policy from the database: $out"; return 1; }
+
+	src="$HEADSCALE_OS_POLICY_TEMPLATE"
+	[ -f "$HEADSCALE_OS_POLICY_FILE" ] && src="$HEADSCALE_OS_POLICY_FILE"
+	out="$(headscale_os_policy_import "$src")" || { refuse "importing the ACL policy from $src failed: $out"; return 1; }
+	if [ "$src" = "$HEADSCALE_OS_POLICY_FILE" ]; then
+		mv "$HEADSCALE_OS_POLICY_FILE" "$HEADSCALE_OS_POLICY_FILE.imported"
+		src="$HEADSCALE_OS_POLICY_FILE.imported"
+	fi
+	logger -t headscale -p daemon.notice "imported the ACL policy from $src into the database"
+	echo "headscale-os: imported the ACL policy from $src into headscale's database" > /dev/console
+	headscale_os_policy_restore_comments "$src" </dev/null >/dev/null 2>&1 &
+}
+
+start_service() {
+	mkdir -p "$STATE_DIR"
+
+	[ -f "$STATE_DIR/data-ok" ] || { refuse "data disk not available (see $STATE_DIR/status)"; return 1; }
+	[ -f "$CONFIG" ] || { refuse "$CONFIG missing"; return 1; }
+	grep -v '^[[:space:]]*#' "$CONFIG" | grep -q 'CHANGE-ME' && { refuse "edit $CONFIG and replace all CHANGE-ME placeholders"; return 1; }
+
+	local mode watch="$CONFIG"
+	mode="$(headscale_os_policy_mode "$CONFIG")"
+	case "$mode" in
+		database)
+			prepare_policy_db || return 1
+			;;
+		file)
+			[ -f "$HEADSCALE_OS_POLICY_FILE" ] || { refuse "policy.mode is file, but $HEADSCALE_OS_POLICY_FILE is missing"; return 1; }
+			watch="$CONFIG $HEADSCALE_OS_POLICY_FILE"
+			;;
+		*)
+			refuse "unknown policy.mode '$mode' in $CONFIG (use database or file)"
+			return 1
+			;;
+	esac
+
+	mkdir -p /var/run/headscale
+	chown headscale:headscale /var/run/headscale
+	chmod 0750 /var/run/headscale
+	echo "headscale started (ACL policy: $mode)" > "$STATE_DIR/headscale-status"
+
+	procd_open_instance
+	procd_set_param command "$PROG" serve --config "$CONFIG"
+	procd_set_param user headscale
+	procd_set_param group headscale
+	procd_set_param no_new_privs 1
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param term_timeout 15
+	# shellcheck disable=SC2086
+	procd_set_param file $watch
+
+	if [ -x /sbin/ujail ]; then
+		procd_add_jail headscale log requirejail
+		procd_set_param capabilities /etc/capabilities/headscale.json
+		procd_add_jail_mount "$PROG" /etc/ssl /etc/hosts /etc/resolv.conf \
+			/tmp/resolv.conf.d /etc/passwd /etc/group
+		procd_add_jail_mount_rw /data/headscale /var/run/headscale
+	fi
+	procd_close_instance
+}
+
+reload_service() {
+	# headscale reloads the ACL policy on SIGHUP (file mode: re-reads the file)
+	procd_send_signal headscale '*' HUP
+}
+
+service_triggers() {
+	procd_add_reload_trigger headscale
+}

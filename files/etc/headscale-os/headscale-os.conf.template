@@ -1,0 +1,59 @@
+# headscale-os settings (/data/etc/headscale-os.conf), read once at boot:
+# reboot after editing. Shell syntax: NAME="value", no spaces around "=".
+#
+# Every setting below is commented out and shows its default or an example.
+# Remove the leading "# " to use one. SSH, remote syslog and the WireGuard
+# tunnel stay OFF unless their *_ENABLE switch is "1"; their other settings
+# are ignored while the switch is off. Invalid values are reported on the
+# console and in the log (logread).
+#
+# This file was created from /etc/headscale-os/headscale-os.conf.template on
+# first boot. The template always lists the settings of the running image.
+# Full documentation: README.md, section "Settings".
+
+# --- SSH (tcp/22) ------------------------------------------------------------
+# Key-only login as root with /data/ssh/authorized_keys. New connections are
+# rate limited per source.
+# SSH_ENABLE="0"
+# Sources allowed on the uplink: addresses or prefixes, separated by spaces,
+# "any" (the default, also when unset) or "none" (uplink closed).
+# SSH_ALLOW_FROM="192.0.2.10/32 2001:db8::/48"
+
+# --- Uplink network ----------------------------------------------------------
+# Default: eth0, DHCPv4 + DHCPv6 (SLAAC).
+# NET_DEVICE="eth0"
+# Static addresses. IPv4 and IPv6 are independent: an unset NET_IPV4 or
+# NET_IPV6 keeps that family on DHCP. Addresses with prefix length; IPv4:
+# one address, IPv6: one or more, separated by spaces (e.g. GUA and ULA).
+# A static IPv6 address replaces DHCPv6 and SLAAC on the uplink.
+# NET_IPV4="192.0.2.10/24"
+# NET_IPV4_GATEWAY="192.0.2.1"
+# NET_IPV6="2001:db8::10/64 fd12:3456:789a::10/64"
+# NET_IPV6_GATEWAY="fe80::1"
+# DNS servers (IPv4 and/or IPv6), replacing those from DHCP. Needed when both
+# families are static.
+# NET_DNS="192.0.2.1 2001:db8::1"
+
+# --- Console -----------------------------------------------------------------
+# Keyboard layout (default: the build default). The kernel command line
+# option headscale-os.keymap= takes precedence.
+# KEYMAP="us"
+
+# --- Remote syslog -----------------------------------------------------------
+# Not encrypted: use a collector on the local network or through the
+# WireGuard tunnel below.
+# LOG_ENABLE="0"
+# LOG_IP="192.0.2.20"
+# LOG_PORT="514"
+# LOG_PROTO="udp"            # udp or tcp
+
+# --- WireGuard tunnel to one peer (outbound only) ----------------------------
+# The private key is generated on first use: /data/wireguard/private.key,
+# public key in /data/wireguard/public.key.
+# WG_ENABLE="0"
+# WG_ADDRESS="10.99.0.2/32"                     # this box's tunnel address(es)
+# WG_PEER_PUBLIC_KEY="xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+# WG_PEER_ENDPOINT="logs.example.com:51820"     # host, host:port or [IPv6]:port
+# WG_PEER_ALLOWED_IPS="10.99.0.1/32"            # addresses reached through the tunnel
+# WG_KEEPALIVE="25"                             # seconds, 0 = off
+# WG_SSH_ALLOW_FROM="10.99.0.1/32"              # SSH over the tunnel (needs SSH_ENABLE="1")
