@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# Automatic backups to /data/backup/ (/usr/libexec/headscale-os/backupd).
+# BACKUP_INTERVAL in headscale-os.conf: hours between backups (default 24, "0" = off).
+
+START=99
+STOP=05
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+start_service() {
+	local hours
+	[ -f "$HSOS_STATE/data-ok" ] || return 0
+	hours="$(hsos_conf_get BACKUP_INTERVAL)"
+	case "${hours:=24}" in
+		*[!0-9]*|?????*)
+			logger -t headscale-os-backup -p daemon.err "invalid BACKUP_INTERVAL '$hours' (hours, 0 = off) - using 24"
+			hours=24
+			;;
+	esac
+	[ "$hours" -gt 0 ] || return 0
+	procd_open_instance backupd
+	procd_set_param command /usr/libexec/headscale-os/backupd "$hours"
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
+}
