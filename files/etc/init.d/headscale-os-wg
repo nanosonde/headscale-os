@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# WireGuard server (WG_MODE="server"): log peers that connect or are gone, and keep the
+# list of peers for the console and the SSH login (/usr/libexec/headscale-os/wg-peers).
+
+START=99
+STOP=05
+USE_PROCD=1
+
+. /lib/functions/headscale-os.sh
+
+start_service() {
+	/usr/libexec/headscale-os/wg-peers     # without a server: removes an old list
+	case "$(cat "$HSOS_STATE/wireguard" 2>/dev/null)" in
+		"configured: server "*) ;;
+		*) return 0 ;;
+	esac
+	procd_open_instance wg-peers
+	procd_set_param command /bin/sh -c 'while sleep 30; do /usr/libexec/headscale-os/wg-peers; done'
+	procd_set_param respawn 3600 10 0
+	procd_close_instance
+}

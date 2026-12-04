@@ -1,0 +1,71 @@
+# Packages passed to the OpenWrt Image Builder (one per line, '#' comments).
+# A leading '-' removes a package from the target's default set.
+# All packages come from the official OpenWrt feeds.
+
+# --- data disk ---------------------------------------------------------------
+blkid
+e2fsprogs
+kmod-fs-ext4
+kmod-usb-storage
+# consistent copy of headscale's database (headscale-os-backup)
+sqlite3-cli
+
+# --- admin tools ---------------------------------------------------------------
+# nano with all features (syntax highlighting, undo, search & replace, ...)
+nano-full
+
+# --- console keymap loader (/usr/sbin/headscale-os-keymap) -----------------------
+ucode
+ucode-mod-fs
+
+# --- SSH bans: banIP blocks sources of bot logins for a while (SSH_BAN_TIME) ----
+# Only its log monitor is used: no blocklist downloads.
+banip
+
+# --- optional WireGuard tunnel (WG_* in /data/etc/headscale-os.conf) ------------
+kmod-wireguard
+wireguard-tools
+
+# --- optional dynamic DNS (DDNS_* in /data/etc/headscale-os.conf) ---------------
+# ddns-scripts itself covers the providers with an update URL; others have a package
+# each. Left out: those that need openssl-util or bind-client (about 10 MB of RAM):
+# aliyun, dnspod-v3, gcp, huaweicloud, nsupdate, route53, servercow, transip.
+ddns-scripts
+# asks a web service for the public address (DDNS_IP_SOURCE_IPV4="web"), over IPv4 or IPv6 only
+curl
+ddns-scripts-beget
+ddns-scripts-blazingfast
+ddns-scripts-cloudflare
+ddns-scripts-digitalocean
+ddns-scripts-dnsimple
+ddns-scripts-dnspod
+ddns-scripts-freedns
+ddns-scripts-gandi
+ddns-scripts-gandi-v2
+ddns-scripts-godaddy
+ddns-scripts-hetzner-cloud
+ddns-scripts-luadns
+ddns-scripts-namesilo
+ddns-scripts-netcup-com
+ddns-scripts-noip
+ddns-scripts-ns1
+ddns-scripts-one
+ddns-scripts-pdns
+ddns-scripts-porkbun
+ddns-scripts-scaleway
+
+# --- service sandboxing --------------------------------------------------------
+procd-ujail
+ca-bundle
+
+# --- this is a server, not a router: drop router services ---------------------
+-dnsmasq
+-odhcpd-ipv6only
+-ppp
+-ppp-mod-pppoe
+-kmod-nft-offload
+-luci
+-uhttpd
+
+# --- immutable image: no runtime package manager --------------------------------
+-apk-mbedtls
