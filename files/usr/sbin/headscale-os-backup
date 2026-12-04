@@ -1,0 +1,90 @@
+#!/bin/sh
+# Back up everything that makes up this installation, also while headscale runs.
+#
+#   headscale-os-backup          to /data/backup/, keeping the newest BACKUP_KEEP (default 3)
+#   headscale-os-backup FILE     to FILE
+#   headscale-os-backup --auto   to /data/backup/, only if something changed since the last one
+#
+# A backup is a .tar.gz with the same folders as the data disk:
+#   headscale/        the database (consistent copy via sqlite3 .backup), config.yaml,
+#                     noise and DERP keys, ACME account and certificates, and any
+#                     other file in /data/headscale
+#   etc/              headscale-os.conf and the UCI overrides in config/
+#   ssh/, wireguard/  authorized_keys, host keys and tunnel keys
+#   duid              the DHCP client ID (keeps the address)
+#   backup-info.txt   the versions it was made with
+# Not included: the log, older backups, and the system itself (that is the image).
+# It contains SECRETS (private keys, passwords and tokens) and is not encrypted.
+# /data/backup is on the same disk as the data: copy backups to another machine.
+# Restore: scripts/prepare-data-disk.sh --restore FILE <disk>
+. /lib/functions/headscale-os.sh
+
+die() { echo "headscale-os-backup: $*" >&2; logger -t headscale-os-backup -p daemon.err "$*"; exit 1; }
+
+auto=0 to="${1:-}"
+case "$to" in
+	--auto) auto=1 to="" ;;
+	-*) sed -n '2,/^\. /{s/^# \{0,1\}//;/^\. /d;p}' "$0"; exit 1 ;;
+esac
+
+[ -f "$HSOS_STATE/data-ok" ] || die "data disk not available (see $HSOS_STATE/status)"
+db=/data/headscale/db.sqlite
+[ -f "$db" ] || { [ "$auto" = 1 ] && exit 0; } || die "no database yet ($db)"
+
+umask 077
+# one at a time: the automatic and a manual backup share the work folder
+exec 9> /var/lock/headscale-os-backup.lock
+flock -n 9 || die "another backup is running"
+tmp=/data/backup/work.tmp out=/data/backup/out.tmp
+trap 'rm -rf "$tmp" "$out"' EXIT
+rm -rf "$tmp"
+mkdir -p "$tmp/headscale" && chmod 700 /data/backup || die "cannot write to /data/backup"
+
+# --- headscale: everything but the live database, which is copied via sqlite3
+for f in /data/headscale/* /data/headscale/.[!.]*; do
+	case "${f##*/}" in db.sqlite|db.sqlite-*) continue ;; esac
+	[ -e "$f" ] || continue
+	cp -a "$f" "$tmp/headscale/" || die "cannot copy $f"
+done
+err="$(sqlite3 "$db" ".timeout 10000" ".backup '$tmp/headscale/db.sqlite'" 2>&1)" || die "sqlite3 backup failed: $err"
+
+# --- settings and keys
+for f in etc ssh wireguard duid; do
+	[ -e "/data/$f" ] || continue
+	cp -a "/data/$f" "$tmp/" || die "cannot copy /data/$f"
+done
+
+# only plain files and folders: a restore refuses anything else
+find "$tmp" ! -type f ! -type d -exec rm -f {} \;
+
+# changed since the last one in /data/backup? (contents and names of all files)
+sum="$(cd "$tmp" && find . -type f | sort | tr '\n' '\0' | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+[ "$auto" = 1 ] && [ "$sum" = "$(cat /data/backup/last.sha256 2>/dev/null)" ] && exit 0
+
+(. /etc/headscale-os-release
+cat > "$tmp/backup-info.txt" <<EOT
+FORMAT=1
+DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+HEADSCALE_OS_VERSION=$HEADSCALE_OS_VERSION
+HEADSCALE_OS_TARGET=$HEADSCALE_OS_TARGET
+HEADSCALE_VERSION=$HEADSCALE_VERSION
+EOT
+)
+tar -czf "$out" -C "$tmp" $(cd "$tmp" && ls) && tar -tzf "$out" >/dev/null || die "tar failed (data disk full?)"
+sync
+
+if [ -n "$to" ]; then
+	mv -f "$out" "$to" || die "cannot write $to"
+else
+	to="/data/backup/headscale-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+	mv -f "$out" "$to" || die "cannot write $to"
+	echo "$sum" > /data/backup/last.sha256
+	keep="$(hsos_conf_get BACKUP_KEEP)"
+	case "${keep:=3}" in *[!0-9]*|0) keep=3 ;; esac
+	ls /data/backup/headscale-backup-*.tar.gz | sort -r | tail -n +$((keep + 1)) | while read -r old; do
+		rm -f "$old"
+	done
+fi
+
+logger -t headscale-os-backup "backup written: $to"
+echo "backup written: $to"

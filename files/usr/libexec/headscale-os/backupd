@@ -1,0 +1,18 @@
+#!/bin/sh
+# backupd <hours>: automatic backups to /data/backup/ (procd service headscale-os-backup),
+# only when something changed: the first 10 minutes after boot, then every <hours>.
+# A failed backup is retried after an hour. Without a running headscale with a
+# database there is nothing to back up yet, and that must not count as done.
+. /lib/functions/headscale-os.sh
+
+next=600
+while :; do
+	sleep 60
+	up="$(cut -d. -f1 /proc/uptime)"
+	[ "$up" -ge "$next" ] && [ -f /data/headscale/db.sqlite ] && hsos_headscale_running || continue
+	if headscale-os-backup --auto >/dev/null 2>&1; then
+		next=$((up + $1 * 3600))
+	else
+		next=$((up + 3600))
+	fi
+done
