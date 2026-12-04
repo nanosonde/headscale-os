@@ -1,0 +1,37 @@
+# Packages passed to the OpenWrt Image Builder (one per line, '#' comments).
+# A leading '-' removes a package from the target's default set.
+# All packages come from the official OpenWrt feeds.
+
+# --- data disk ---------------------------------------------------------------
+blkid
+e2fsprogs
+kmod-fs-ext4
+kmod-usb-storage
+
+# --- admin tools ---------------------------------------------------------------
+# nano with all features (syntax highlighting, undo, search & replace, ...)
+nano-full
+
+# --- console keymap loader (/usr/sbin/headscale-os-keymap) -----------------------
+ucode
+ucode-mod-fs
+
+# --- optional WireGuard tunnel (WG_* in /data/etc/headscale-os.conf) ------------
+kmod-wireguard
+wireguard-tools
+
+# --- service sandboxing --------------------------------------------------------
+procd-ujail
+ca-bundle
+
+# --- this is a server, not a router: drop router services ---------------------
+-dnsmasq
+-odhcpd-ipv6only
+-ppp
+-ppp-mod-pppoe
+-kmod-nft-offload
+-luci
+-uhttpd
+
+# --- immutable image: no runtime package manager --------------------------------
+-apk-mbedtls
