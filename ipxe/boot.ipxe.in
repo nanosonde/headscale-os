@@ -1,0 +1,17 @@
+#!ipxe
+# headscale-os @VERSION@ (@TARGET@)
+#
+# Kernel and initrd are loaded relative to the URL this script was fetched
+# from, so keep the three files together (e.g. on a local HTTP server, or
+# chain the GitHub release asset URL if your iPXE build supports HTTPS).
+# Optional: "set headscale-os-base http://server/path/" before chaining this script.
+# Extra kernel options: "set headscale-os-args headscale-os.datawait=60" before chaining.
+
+echo Booting headscale-os @VERSION@ ...
+kernel ${headscale-os-base}@KERNEL@ initrd=initrd @CMDLINE@ ${headscale-os-args} || goto failed
+initrd --name initrd ${headscale-os-base}@INITRD@ || goto failed
+boot || goto failed
+
+:failed
+echo headscale-os boot failed
+shell
