@@ -1,0 +1,165 @@
+#!/bin/sh
+# headscale-os console (replaces OpenWrt's /usr/libexec/login.sh).
+#
+# procd runs this on every console (inittab askconsole/askfirst): a read-only
+# status screen with a small menu. No pager, no editor; input is only compared
+# against fixed menu keys. "Root shell" opens a root shell without a password:
+# the console is the trust boundary (anyone at it can edit the kernel command
+# line), so a password would only pretend to protect it. Opening the shell is
+# logged (auth.warn), so it reaches remote syslog.
+
+[ -t 0 ] && {
+	tty_dev=$(readlink /proc/self/fd/0)
+	case "$tty_dev" in
+		/dev/console|/dev/tty[0-9]*)
+			export TERM=${TERM:-linux}
+			;;
+		/dev/*)
+			export TERM=vt102
+			;;
+	esac
+}
+
+STATE=/var/run/headscale-os
+
+# --- one instance per terminal ------------------------------------------------
+# /dev/console and the serial device can be the same terminal (askconsole and
+# askfirst both run); two readers would split the keystrokes between them.
+real_tty() {
+	local t
+	t="$(readlink /proc/self/fd/0)"
+	[ "$t" = /dev/console ] && t="/dev/$(awk '{print $NF}' /sys/class/tty/console/active 2>/dev/null)"
+	t="${t#/dev/}"
+	echo "${t:-unknown}" | tr -c 'A-Za-z0-9\n' '_'
+}
+mkdir -p "$STATE"
+lock="$STATE/console.$(real_tty).lock"
+if ! mkdir "$lock" 2>/dev/null; then
+	pid="$(cat "$lock/pid" 2>/dev/null)"
+	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		# another instance serves this terminal: stay out of its way
+		while :; do sleep 3600; done
+	fi
+	rm -rf "$lock"
+	mkdir "$lock" 2>/dev/null || { while :; do sleep 3600; done; }
+fi
+echo $$ > "$lock/pid"
+
+trap '' INT QUIT TSTP
+
+# --- helpers ------------------------------------------------------------------
+COLS="$(stty size 2>/dev/null | awk '{print $2}')"
+[ "${COLS:-0}" -ge 40 ] 2>/dev/null || COLS=100
+cut_line() { cut -c1-"$COLS"; }
+# headscale CLI calls must not hang the console
+tmo() { if command -v timeout >/dev/null; then timeout 15 "$@"; else "$@"; fi; }
+
+wait_enter() {
+	printf '\n Press Enter to return. '
+	read -r _ || sleep 1
+}
+
+iface_addrs() {
+	# iface_addrs <interface>: its IPv4/IPv6 addresses
+	ubus call "network.interface.$1" status 2>/dev/null |
+		jsonfilter -e '@["ipv4-address"][*].address' -e '@["ipv6-address"][*].address' 2>/dev/null |
+		tr '\n' ' '
+}
+
+status() {
+	local v hs ip wg log
+	[ -r /etc/headscale-os-release ] && . /etc/headscale-os-release
+	printf '\033[H\033[2J'
+	echo " headscale-os console - $(cat /proc/sys/kernel/hostname) - $(date '+%Y-%m-%d %H:%M:%S %Z')"
+	echo " headscale-os ${HEADSCALE_OS_VERSION:-?} | OpenWrt ${OPENWRT_VERSION:-?} | headscale ${HEADSCALE_VERSION:-?}"
+	echo " uptime    : $(uptime | sed 's/^ *//')" | cut_line
+	echo
+	echo " data disk : $(cat "$STATE/status" 2>/dev/null || echo unknown)" | cut_line
+	if pidof headscale >/dev/null; then hs="running"; else hs="NOT running"; fi
+	echo " headscale : $hs - $(cat "$STATE/headscale-status" 2>/dev/null || echo unknown)" | cut_line
+	ip="$(iface_addrs wan)$(iface_addrs wan6)"
+	echo " network   : ${ip:-no address}" | cut_line
+	echo " ssh       : $(cat "$STATE/ssh" 2>/dev/null || echo off)" | cut_line
+	log="$(uci -q get system.@system[0].log_ip)"
+	if [ -n "$log" ]; then
+		log="on: $(uci -q get system.@system[0].log_proto) to $log port $(uci -q get system.@system[0].log_port)"
+	fi
+	echo " syslog    : ${log:-off (local only)}" | cut_line
+	wg="$(cat "$STATE/wireguard" 2>/dev/null)"
+	if [ -n "$wg" ]; then
+		v="$(wg show wg0 latest-handshakes 2>/dev/null | awk '{print $2; exit}')"
+		if [ "${v:-0}" -gt 0 ] 2>/dev/null; then
+			wg="$wg, last handshake $(( $(date +%s) - v ))s ago"
+		fi
+	fi
+	echo " wireguard : ${wg:-off}" | cut_line
+	echo
+	echo " recent warnings and errors:"
+	v="$(logread -l 300 2>/dev/null | grep -E ' [a-z]+\.(warn|err|crit|alert|emerg) ' | tail -n 5)"
+	if [ -n "$v" ]; then
+		echo "$v" | sed 's/^[A-Z][a-z][a-z] \(.\{15\}\) [0-9]\{4\} /  \1 /' | cut_line
+	else
+		echo "  (none)"
+	fi
+	echo
+	echo " [Enter] refresh   1 log   2 headscale nodes/users   3 reboot   4 power off   5 root shell"
+	printf ' > '
+}
+
+show_log() {
+	printf '\033[H\033[2J'
+	echo " last 40 log messages (newest last):"
+	echo
+	logread -l 40 2>/dev/null | cut_line
+	wait_enter
+}
+
+show_headscale() {
+	printf '\033[H\033[2J'
+	if ! pidof headscale >/dev/null; then
+		echo " headscale is not running: $(cat "$STATE/headscale-status" 2>/dev/null)"
+	else
+		echo " users:"
+		tmo headscale users list 2>&1 | head -n 15 | cut_line
+		echo
+		echo " nodes:"
+		tmo headscale nodes list 2>&1 | head -n 20 | cut_line
+	fi
+	wait_enter
+}
+
+confirm() {
+	# confirm <word>: true if the user types <word>
+	local a
+	printf '\n Type "%s" to confirm, anything else to cancel: ' "$1"
+	read -r a || return 1
+	[ "$a" = "$1" ]
+}
+
+# --- main loop ------------------------------------------------------------------
+# refresh every 15 s if this shell's read supports a timeout (EOF = 1, bad option = 2)
+( read -r -t 1 _ </dev/null ) 2>/dev/null
+if [ $? -le 1 ]; then refresh="-t 15"; else refresh=""; fi
+while :; do
+	status
+	# shellcheck disable=SC2086
+	if ! read -r $refresh choice; then
+		# timeout (refresh) or end of input (avoid a busy loop)
+		sleep 1
+		continue
+	fi
+	case "$choice" in
+		1) show_log ;;
+		2) show_headscale ;;
+		3) confirm reboot && { echo " rebooting..."; reboot; sleep 60; } ;;
+		4) confirm poweroff && { echo " powering off..."; poweroff; sleep 60; } ;;
+		5)
+			logger -t headscale-os -p auth.warn "console root shell opened on $(real_tty)"
+			printf '\033[H\033[2J root shell - "exit" returns to the status screen\n\n'
+			# a child, not exec: the menu comes back as soon as the shell ends
+			# (no waiting for procd's respawn); default signals inside the shell
+			( trap - INT QUIT TSTP; exec /bin/ash --login )
+			logger -t headscale-os -p auth.notice "console root shell closed on $(real_tty)"
+			;;
+	esac
+done

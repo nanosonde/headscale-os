@@ -1,0 +1,29 @@
+#!/bin/sh
+# initramfs entrypoint.
+#
+# The kernel unpacks the image into the special "rootfs" mount, which can
+# never be pivot_root()ed. procd's ujail sandbox (used for headscale and
+# ntpd) needs pivot_root, so stage 1 copies the image into a regular tmpfs
+# and switch_root()s into it. switch_root frees the old rootfs content, so
+# this costs no RAM afterwards.
+#
+# INITRAMFS=1 makes OpenWrt's preinit skip mount_root: the RAM rootfs is used
+# as-is and every boot starts from the pristine image.
+export INITRAMFS=1
+
+if [ "$$" = 1 ] && /bin/mount -t tmpfs -o mode=0755 tmpfs /mnt; then
+	copied=1
+	for d in /*; do
+		[ "$d" = /mnt ] && continue
+		/bin/cp -a "$d" /mnt/ || { copied=0; break; }
+	done
+	if [ "$copied" = 1 ] && /bin/mkdir -m 0755 /mnt/mnt; then
+		exec /sbin/switch_root /mnt /sbin/init
+	fi
+	# copy or switch_root failed (e.g. too little RAM): boot from the plain
+	# initramfs. Jailed services (headscale) will then refuse to start.
+	echo "headscale-os: switch_root to tmpfs failed, ujail sandbox unavailable" > /dev/console
+	/bin/umount /mnt
+fi
+
+exec /sbin/init
