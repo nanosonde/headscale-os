@@ -1,11 +1,18 @@
 # headscale-os
 
-[![Build](https://github.com/nanosonde/headscale-os/actions/workflows/build.yml/badge.svg)](https://github.com/nanosonde/headscale-os/actions/workflows/build.yml)
+[![Build](https://github.com/nanosonde/headscale-os/actions/workflows/build.yml/badge.svg?branch=headscale-0.30)](https://github.com/nanosonde/headscale-os/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/github/license/nanosonde/headscale-os)](LICENSE)
-[![headscale 0.29.x](https://img.shields.io/badge/headscale-0.29.x-4f46e5)](https://github.com/juanfont/headscale)
+[![headscale 0.30.x](https://img.shields.io/badge/headscale-0.30.x-4f46e5)](https://github.com/juanfont/headscale)
 [![OpenWrt stable](https://img.shields.io/badge/OpenWrt-stable-00b5e2?logo=openwrt&logoColor=white)](https://openwrt.org/)
 [![Targets](https://img.shields.io/badge/targets-x86__64%20%7C%20arm64-555)](#building)
 [![Boot](https://img.shields.io/badge/boot-BIOS%20%7C%20UEFI%20%7C%20PXE%20%7C%20iPXE-555)](#2-boot)
+
+> [!WARNING]
+> **Development branch `headscale-0.30`: not for production.** It adapts headscale-os to the upcoming
+> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1) series, which is still in
+> pre-release (alpha). Builds of this branch use the newest 0.30 pre-release, and CI publishes nothing built from
+> it, not even a pre-release. Once headscale 0.30 is stable, the branch is merged into
+> [`main`](https://github.com/nanosonde/headscale-os/tree/main) (headscale 0.29.x).
 
 > [!IMPORTANT]
 > **This project is for PCs, servers and virtual machines** (x86_64, and arm64 with UEFI).
@@ -31,7 +38,7 @@ It runs entirely from RAM. headscale-os is a community project, not affiliated w
 | SSH | Off by default. When enabled: key-only (dropbear), with no password and no root-password auth, open on the uplink to any source unless narrowed with an allow-list, and new connections are rate limited per source. Sources of bot logins are blocked for a day ([SSH bans](#ssh-bans)). Root has no usable password. Host keys persist on the data disk. |
 | Console | One boot mode. Every console shows a read-only status screen with a small menu (log, nodes, reboot, power off, root shell). The root shell needs no password, because the console is the trust boundary (see [Console](#console)); opening it is logged. |
 | headscale | Runs as user `headscale` (uid 900) in a procd **ujail** (own mount namespace, read-only binary, write access only to `/data/headscale`), with no capabilities and `no_new_privs`. It never binds privileged ports. |
-| Fail closed | With no data disk, an ambiguous one, a broken one, or an unedited or invalid config (`headscale configtest`), headscale does not start. The console and syslog say why. |
+| Fail closed | With no data disk, an ambiguous one, a broken one, or an unedited or invalid config (`headscale check all`), headscale does not start. The console and syslog say why. |
 | QEMU guest agent | x86_64 only. Starts only if the VM provides the agent channel. Restricted to info queries, shutdown/reboot and filesystem freeze/thaw/trim; `guest-exec`, file access, password and SSH-key RPCs are disabled. |
 | Kernel | sysctl hardening (kptr/dmesg restrict, no redirects, rp_filter, BPF hardening, …). |
 | Supply chain | Signature and checksum verification of all downloads. GitHub Actions are pinned by commit SHA (updated by Dependabot). |
@@ -48,21 +55,21 @@ It runs entirely from RAM. headscale-os is a community project, not affiliated w
 |---|---|---|
 | `target` | `all` | `all`, `x86_64` or `armsr-armv8`. The targets are built in parallel. |
 | `openwrt_version` | `latest` | OpenWrt release, e.g. `25.12.7`. `latest` is the newest stable release from downloads.openwrt.org. |
-| `headscale_version` | `latest` | headscale release, e.g. `0.29.9`. `latest` is the newest stable **0.29.x**; other series are refused (see [headscale versions](#headscale-versions)). |
+| `headscale_version` | `latest` | headscale release, e.g. `0.30.0`. `latest` is the newest stable **0.30.x**, or its newest pre-release while there is no stable one; other series are refused (see [headscale versions](#headscale-versions)). |
 | `keymap` | `de-latin1-nodeadkeys` | Default console keyboard layout, e.g. `fr-latin9`, `uk`, `us` (see [Keyboard layout](#keyboard-layout)) |
 | `smoketest` | `true` | Boots the image in QEMU and runs the tests in [scripts/qemu-smoketest.sh](scripts/qemu-smoketest.sh) |
-| `publish_release` | `true` | With `target` `all` only: creates one GitHub pre-release `owrt<ver>-hs<ver>-<date>-<sha>` with the files of both targets and one `SHA256SUMS`. Its notes list the commits since the previous release. A single-target run only uploads workflow artifacts. Releases with a version number come from tags (see [Releases](#releases)). |
+| `publish_release` | `false` | Refused on this development branch. On `main`: with `target` `all` only: creates one GitHub pre-release `owrt<ver>-hs<ver>-<date>-<sha>` with the files of both targets and one `SHA256SUMS`. Its notes list the commits since the previous release. A single-target run only uploads workflow artifacts. Releases with a version number come from tags (see [Releases](#releases)). |
 
 A build of all targets with the smoketest also runs for every pull request, and every Monday against the newest OpenWrt
-and headscale 0.29.x, to find breakage upstream early. These builds publish nothing.
+and headscale 0.30.x, to find breakage upstream early. These builds publish nothing.
 
 ### Locally
 
 ```sh
 scripts/docker-build.sh x86_64          # or armsr-armv8; needs Docker only
-OPENWRT_VERSION=24.10.8 HEADSCALE_VERSION=0.29.9 scripts/docker-build.sh x86_64
+OPENWRT_VERSION=25.12.6 HEADSCALE_VERSION=0.30.0-alpha.1 scripts/docker-build.sh x86_64
 KEYMAP=us scripts/docker-build.sh x86_64   # US console layout instead of the German default
-scripts/docker-build.sh --run scripts/check-image.sh x86_64   # static checks; also log-test.sh, backup-test.sh, ddns-test.sh
+scripts/docker-build.sh --run scripts/check-image.sh x86_64   # static checks; also log-test.sh, backup-test.sh, ddns-test.sh, config-test.sh
 scripts/qemu-smoketest.sh x86_64        # needs qemu-system-x86_64, mkfs.ext4, ssh
 ```
 
@@ -154,12 +161,15 @@ The initrd is gzip-compressed on x86_64. On armsr-armv8 it is an uncompressed cp
 
 1. Boot with the data disk attached. `config.yaml` is seeded, and headscale refuses to start while `CHANGE-ME` placeholders remain.
 2. Make sure DNS for your headscale hostname points to the server, and that **tcp/443** and **udp/3478** reach it.
-3. Edit `/data/headscale/config.yaml`: `server_url`, `tls_letsencrypt_hostname`, `acme_email` and `dns.base_domain`.
+3. Edit `/data/headscale/config.yaml`: `server_url`, `tls.acme.hostname`, `tls.acme.email` and `dns.base_domain`.
+   headscale checks the file strictly: it also refuses to start with a key it doesn't know, and `headscale check all`
+   lists every problem.
    Either fill it in beforehand and install it with `prepare-data-disk.sh --config`, or edit it on the box with `nano`
    (full version) or `vi`: on the console (KVM or serial) with menu entry `5` (root shell, see
    [Console](#console)), or over SSH if you enabled it.
 4. `service headscale start`, then follow the logs with `logread -f -e headscale`.
-5. Create a user and a key: `headscale users create alice`, then `headscale preauthkeys create --user <id>`.
+5. Create a user and a key: `headscale users create alice`, then `headscale auth keys create alice --expiry 1h`.
+   Clients need Tailscale 1.86 or newer. `headscale --help` and `man headscale` list every command.
 
 ### ACL policy
 
@@ -175,7 +185,7 @@ appliance and through the headscale API:
   ```sh
   headscale policy get > /tmp/p.hujson
   nano /tmp/p.hujson
-  headscale policy check -f /tmp/p.hujson && headscale policy set -f /tmp/p.hujson
+  headscale check policy /tmp/p.hujson && headscale policy set /tmp/p.hujson
   ```
   Changes take effect immediately; no restart is needed.
 - **File mode:** if you prefer editing a file, set `policy.mode: file` in `config.yaml`; `service headscale reload`
@@ -189,20 +199,28 @@ headscale's REST API (`/api/v1/...`) is served on the same port as the clients u
 admin tool can manage users, machines and the ACL policy without SSH. Every API request needs an API key:
 
 ```sh
-headscale apikeys create --expiration 90d   # shown only once; store it in a password manager or OS keyring
-headscale apikeys list                      # prefixes and expiry dates
-headscale apikeys expire --prefix <prefix>  # revoke a key
+headscale api keys create --expiry 90d   # shown only once; store it in a password manager or OS keyring
+headscale api keys list                  # IDs, prefixes and expiry dates
+headscale api keys delete <prefix>       # revoke a key
 ```
 
 An API key has **full admin rights** over the tailnet. Use short expiry times and revoke keys you no longer need.
-The admin gRPC API stays bound to localhost; the CLI on the appliance uses the local unix socket.
+The CLI on the appliance uses the local unix socket. headscale 0.30 has no gRPC API any more; `/api/v1` is served
+until headscale 0.33.
 
 ### headscale versions
 
-headscale-os supports one headscale release series at a time, currently **0.29.x**. `latest` (build input and
-`HEADSCALE_VERSION`) resolves to the newest stable 0.29.x release, and other versions are refused. headscale 0.30
-removes gRPC and replaces the REST API, which needs changes in headscale-os (config template) and in API clients first.
-For experiments, `HEADSCALE_SERIES=0.30 scripts/docker-build.sh x86_64` overrides the series.
+headscale-os supports one headscale release series at a time, currently **0.30.x**. `latest` (build input and
+`HEADSCALE_VERSION`) resolves to the newest stable 0.30.x release, or to its newest pre-release (alpha < beta < rc)
+while there is none, and other versions are refused. A new series changes the config, the CLI and the database in
+ways headscale-os has to follow first. For experiments, `HEADSCALE_SERIES=0.31 scripts/docker-build.sh x86_64`
+overrides the series.
+
+headscale migrates its database one minor version at a time and never back: an image may keep the headscale series
+of the data disk or move to the next one (0.30 → 0.31), and a migrated database can't be used by the older headscale
+again. The first start on a new data disk, or after such a step, creates or migrates the database with a short local
+run of headscale (reachable only from the box itself) before the ACL policy is read; the console shows
+`migrating the database (can take minutes)`.
 
 ### Settings
 
@@ -366,7 +384,7 @@ IPv4 and IPv6 address in the DNS at boot and whenever they change.
   published: set `DDNS_IP_DNS_SERVER_IPV4` or `NET_DNS` to a public server.
   (`DDNS_IP_SOURCE_IPV6="dnscopy"` with `DDNS_IP_HOSTNAME_IPV6` and `DDNS_IP_DNS_SERVER_IPV6` copies the AAAA record,
   but that is only right for a name that has the box's own IPv6 address.)
-- `server_url`, `tls_letsencrypt_hostname` and `DDNS_HOSTNAME` must be the same name.
+- `server_url`, `tls.acme.hostname` and `DDNS_HOSTNAME` must be the same name.
 - The console and the login banner show the result: `update sent`, and `ok` once the DNS shows the address. Details
   are in `/var/log/ddns/`.
 - After every boot, each family sends one update, even if the DNS is right. deSEC may refuse the second one
@@ -630,7 +648,7 @@ xterm.js with a `serial0` socket). It works without a data disk too.
 headscale-os can run directly on a public IP, for example on a VPS or a dedicated server, with no router or
 NAT in front of it. The defaults already treat the uplink as untrusted:
 
-- Only **tcp/443** (headscale, REST API and DERP) and **udp/3478** (STUN) are open to everyone. Metrics and gRPC
+- Only **tcp/443** (headscale, REST API and DERP) and **udp/3478** (STUN) are open to everyone. Metrics
   listen on localhost only, and :8443 is reachable only through the 443 DNAT.
 - Let's Encrypt uses TLS-ALPN-01 on port 443, so port 80 stays closed.
 - The embedded DERP server only relays for nodes of this tailnet (`verify_clients: true`).
@@ -735,7 +753,8 @@ scp -O root@headscale.example.com:/tmp/backup.tar.gz .      # -O: there is no SF
 
 > **A backup contains secrets and is not encrypted:** private keys, and passwords and tokens from `headscale-os.conf`.
 
-To restore, create a data disk from it, and boot the same or a newer headscale version with it:
+To restore, create a data disk from it, and boot it with the same headscale minor version or the next one (for example
+0.30 → 0.31). An older headscale refuses the database, and headscale migrates it only one minor version at a time:
 
 ```sh
 sudo scripts/prepare-data-disk.sh --restore backup.tar.gz /dev/sdX
@@ -782,10 +801,11 @@ workflow runs it for every target before publishing. It checks, among other thin
   shell without a password and logs it, and `exit` returns to the menu
 - without a data disk, the console shows why and the root shell still works
 
-`check-image.sh`, `log-test.sh`, `backup-test.sh`, `ddns-test.sh` and `wireguard-test.sh` don't boot the image: they run its own programs in
+`check-image.sh`, `log-test.sh`, `backup-test.sh`, `ddns-test.sh`, `wireguard-test.sh` and `config-test.sh` don't boot the image: they run its own programs in
 the build container (`scripts/docker-build.sh --run scripts/<test> <target>`), because the image's busybox lacks common
 tools that a PC has. They check the image's contents and IPv6 address selection, the log on the data disk, backup and
-restore, the configuration made from the WireGuard settings of both modes, and dynamic DNS against a simulated provider. The smoketest also restarts with a restored backup, and checks
+restore, the configuration made from the WireGuard settings of both modes, dynamic DNS against a simulated provider, and the config template and the first start of headscale on a new
+data disk (database created, policy imported with its comments). The smoketest also restarts with a restored backup, and checks
 that the log and the DHCP client ID survive a reboot.
 
 ## Repository layout

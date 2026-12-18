@@ -21,6 +21,7 @@ echo "ssh-ed25519 AAAA test" > "$D/ssh/authorized_keys"; echo host > "$D/ssh/dro
 echo wg > "$D/wireguard/private.key"; echo 00040123456789abcdef0123456789abcdef > "$D/duid"; echo log > "$D/log/2026-01-01.log"
 chmod 600 "$D/headscale/noise_private.key" "$D"/ssh/* "$D"/wireguard/*
 ln -s /etc/passwd "$D/headscale/link"
+: > "$D/headscale/db.sqlite.lock"   # headscale 0.30 holds it while it runs
 dev "headscale-os-backup /tmp/b.tar.gz" || die "no backup to test with"
 B="$R/tmp/b.tar.gz"
 tar -tzf "$B" | sed 's|/$||' | sort > "$W/list"
@@ -30,6 +31,7 @@ for f in headscale/db.sqlite headscale/config.yaml headscale/noise_private.key h
 	check "contains $f" grep -qxF "$f" "$W/list"
 done
 check "no log or links" t '! grep -qE "^log|link|lost" "$W/list"'
+check "no database lock file" t '! grep -q "db.sqlite.lock" "$W/list"'
 check "backup-info.txt names the version" t 'tar -xOzf "$B" backup-info.txt | grep -q "^HEADSCALE_OS_VERSION=."'
 check "readable by root only" [ "$(stat -c %a "$B")" = 600 ]
 
