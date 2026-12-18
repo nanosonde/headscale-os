@@ -257,16 +257,16 @@ if wait_for "SSH" "$BOOT_TIMEOUT" gssh true; then
 	check "policy.mode is database"      gssh '. /lib/functions/headscale-os.sh; [ "$(headscale_os_policy_mode)" = database ]'
 	check "initial policy imported, file renamed" \
 		gssh '[ -f /data/headscale/policy.hujson.imported ] && [ ! -e /data/headscale/policy.hujson ]'
-	wait_for "policy comments restored" 60 gssh 'headscale policy get | grep -q smoketest-comment' \
+	wait_for "policy with comments" 60 gssh 'headscale policy get | grep -q smoketest-comment' \
 		&& pass "policy imported with its comments" || failed "policy imported with its comments"
 	# the REST API (as used by desktop admin tools) answers through the 443 DNAT
-	APIKEY="$(gssh 'headscale apikeys create --expiration 1h' | tail -n 1)"
+	APIKEY="$(gssh 'headscale api keys create --expiry 1h' | tail -n 1)"
 	check "REST API returns the policy via tcp/443" \
 		sh -c "curl -fsS -H 'Authorization: Bearer $APIKEY' http://127.0.0.1:$HTTP_PORT/api/v1/policy | grep -q smoketest-comment"
 	check "REST API rejects requests without a key" \
 		sh -c "[ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$HTTP_PORT/api/v1/policy)\" = 401 ]"
 	# change the policy (CLI over the socket); the change must survive the reboot
-	gssh 'headscale policy get > /tmp/p.hujson && sed -i "s/smoketest-comment/smoketest-edited/" /tmp/p.hujson && headscale policy set -f /tmp/p.hujson' >/dev/null
+	gssh 'headscale policy get > /tmp/p.hujson && sed -i "s/smoketest-comment/smoketest-edited/" /tmp/p.hujson && headscale policy set /tmp/p.hujson' >/dev/null
 	# WireGuard: interface, key, peer, route and firewall zone
 	check "WireGuard private key generated, root only" gssh 'ls -l /data/wireguard/private.key | grep -q "^-rw-------"'
 	check "network config with the key is root only" gssh 'ls -l /etc/config/network | grep -q "^-rw-------"'
@@ -428,7 +428,7 @@ if wait_for "refusal message" "$BOOT_TIMEOUT" grep -q "replace all CHANGE-ME" "$
 	# first configuration on the box, as in the README: edit config.yaml, service headscale start
 	{ cat "$WORK/config.yaml"; echo 'noise: "broken"'; } | gssh 'cat > /data/headscale/config.yaml'
 	gssh 'service headscale start' >/dev/null 2>&1 || true
-	check "a broken config is refused with the reason" gssh 'grep -q "configtest failed: ." /var/run/headscale-os/headscale-status && . /lib/functions/headscale-os.sh && ! hsos_headscale_running'
+	check "a broken config is refused with the reason" gssh 'grep -q "NOT started: /data/headscale/config.yaml: cannot parse" /var/run/headscale-os/headscale-status && . /lib/functions/headscale-os.sh && ! hsos_headscale_running'
 	gssh 'cat > /data/headscale/config.yaml' < "$WORK/config.yaml"
 	gssh 'service headscale start' >/dev/null 2>&1 || true
 	wait_for "headscale" 120 gssh 'headscale users list' || true

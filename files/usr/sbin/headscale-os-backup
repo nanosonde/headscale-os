@@ -40,9 +40,10 @@ trap 'rm -rf "$tmp" "$out"' EXIT
 rm -rf "$tmp"
 mkdir -p "$tmp/headscale" && chmod 700 /data/backup || die "cannot write to /data/backup"
 
-# --- headscale: everything but the live database, which is copied via sqlite3
+# --- headscale: everything but the live database, which is copied via sqlite3,
+# and its lock file (headscale 0.30: held while it runs)
 for f in /data/headscale/* /data/headscale/.[!.]*; do
-	case "${f##*/}" in db.sqlite|db.sqlite-*) continue ;; esac
+	case "${f##*/}" in db.sqlite|db.sqlite-*|db.sqlite.lock) continue ;; esac
 	[ -e "$f" ] || continue
 	cp -a "$f" "$tmp/headscale/" || die "cannot copy $f"
 done

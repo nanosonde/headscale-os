@@ -4,9 +4,10 @@ name: Build headscale-os image
 # pre-release named after the commit. The other runs build and test every target.
 on:
   push:
+    branches: [headscale-0.30]
     tags: ['v*']
   pull_request:
-  # weekly, against the newest OpenWrt and headscale 0.29.x: catches upstream breakage early
+  # weekly, against the newest OpenWrt and headscale 0.30.x: catches upstream breakage early
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
@@ -24,7 +25,7 @@ on:
         type: string
         default: latest
       headscale_version:
-        description: headscale release ("latest" = newest 0.29.x; other series are refused)
+        description: headscale release ("latest" = newest 0.30.x, a pre-release while there is no stable one; other series are refused)
         type: string
         default: latest
       keymap:
@@ -36,9 +37,9 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: Publish one GitHub pre-release with the images of all targets (only with target "all"); versions come from tags
+        description: Publish one GitHub pre-release with the images of all targets (only with target "all"); versions come from tags. Refused on headscale-0.30.
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -77,6 +78,11 @@ jobs:
           IN_PUBLISH: ${{ inputs.publish_release }}
         run: |
           publish=false
+          # headscale-0.30 is a development branch: nothing built from it is published,
+          # not even a pre-release (a version tag must be on main anyway)
+          if [ "$GITHUB_REF_TYPE" = tag ] || [ "$IN_PUBLISH" = true ]; then
+            echo "::error::the headscale-0.30 branch publishes no releases (untick publish_release)"; exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             # a version tag: a release with every target, built from main
             ver="${GITHUB_REF_NAME#v}"
@@ -147,10 +153,11 @@ jobs:
         run: scripts/docker-build.sh --run scripts/check-image.sh "$TARGET"
 
       # shell scripts only, the same on every target
-      - name: Log, backup and dynamic DNS tests
+      # config: the template and a first start with the image's own headscale
+      - name: Log, backup, dynamic DNS and config tests
         if: matrix.target == 'x86_64'
         run: |
-          for t in log backup ddns; do
+          for t in log backup ddns config; do
             scripts/docker-build.sh --run "scripts/$t-test.sh" "$TARGET"
           done
 

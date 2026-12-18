@@ -19,8 +19,8 @@ First version. Nothing has been released yet, so everything below is new.
 - Immutable OpenWrt image that runs entirely from RAM (initramfs), built with the official Image Builder
   (official kernel and packages, no compilation).
 - Official headscale static binary, verified against the release `checksums.txt`. headscale is pinned to the
-  0.29.x series: `latest` resolves to the newest stable 0.29.x release, and other versions are refused unless
-  `HEADSCALE_SERIES` is set (headscale 0.30 removes gRPC and replaces the REST API).
+  0.30.x series: `latest` resolves to the newest stable 0.30.x release, or to its newest pre-release (alpha < beta
+  < rc) while there is none, and other versions are refused unless `HEADSCALE_SERIES` is set.
 - Image Builder downloads verified against the GPG-signed `sha256sums` (OpenWrt release key pinned in `config/keys/`).
 - Targets `x86_64` (default) and `armsr-armv8`.
 - Boot artifacts: hybrid ISO (BIOS + UEFI on x86_64, UEFI on arm64), kernel + initrd for PXE, and an iPXE script.
@@ -57,20 +57,29 @@ First version. Nothing has been released yet, so everything below is new.
 - The log is kept on the data disk for 90 days (`LOG_KEEP_DAYS`, `/data/log`, at most 200 MB or a quarter of the disk)
   and searched with `headscale-os-log`. Repeated successful requests, such as an admin tool polling the API, are
   counted instead of logged one by one.
-- Backups: `headscale-os-backup` writes the database, keys, config and settings into one file while headscale runs.
+- Backups: `headscale-os-backup` writes the database, keys, config and settings into one file while headscale runs
+  (without headscale's database lock file).
   Automatically every 24 hours to `/data/backup`, if something changed (`BACKUP_INTERVAL`, `BACKUP_KEEP`).
   `prepare-data-disk.sh --restore` creates a data disk from it.
 
 #### headscale
 
-- `headscale configtest` runs before every start: an invalid config is refused, and the console says why.
+- `headscale check all` runs before every start: a config with an unknown, removed or wrongly typed key, or a file it
+  names that is broken, is refused, and the console names the first problem.
+- `config.yaml` template with the keys of headscale 0.30 (`tls.acme.*`, `check_updates`, `derp.refresh_interval`,
+  `derp.server.add_region_to_map`; no gRPC).
+- The database of a new data disk is created, and one of the previous headscale minor version migrated, by a short
+  local run of headscale (reachable only from the box) before the ACL policy is read or imported offline: headscale
+  0.30's offline commands do neither.
 - headscale with built-in Let's Encrypt (TLS-ALPN-01) and an embedded DERP/STUN server.
-- REST API on tcp/443 for remote administration (API keys); gRPC stays on localhost.
+- REST API on tcp/443 for remote administration (API keys).
 - ACL policy stored in headscale's database (`policy.mode: database`), so it can be managed with
   `headscale policy set` and through the REST API.
   - On the first start, `policy.hujson` from the data disk, or the built-in allow-all default, is imported
     *before* headscale starts, also with `service headscale start`, so headscale never runs without a policy.
-    Comments are kept.
+    It is stored with its comments directly.
+    Only the server process (`headscale serve`) counts as a running headscale, so a CLI call during the start
+    can't make it skip the import (headscale 0.30 without a policy allows all traffic).
   - The file is then renamed to `policy.hujson.imported`. After that the database is authoritative.
   - `policy.mode: file` remains possible. `headscale-os-policy-to-db` moves a file-mode policy into the database:
     it checks the file first, backs up `config.yaml` and keeps the policy's comments.
@@ -100,8 +109,8 @@ First version. Nothing has been released yet, so everything below is new.
 
 - Every console (KVM, VGA, serial) shows a read-only **status screen** instead of a login prompt: versions, memory use, data disk,
   headscale state (and why it is not running), addresses, dynamic DNS, SSH, log, WireGuard, and recent warnings and
-  errors (headscale's own log level counts). Its menu offers the log, headscale users and nodes (in headscale's colours, only the columns that
-  fit a serial terminal, a node's addresses on one line), reboot, power off and a **root shell**.
+  errors (headscale's own log level counts). Its menu offers the log, headscale users and nodes (the columns that fit a serial
+  terminal, picked with `--columns`; header and online nodes in colour), reboot, power off and a **root shell**.
 - The root shell needs no password: the console is the trust boundary (anyone at it can edit the kernel command line),
   so a password would only pretend to protect it. Opening and closing it are logged (`auth`, reaches remote syslog);
   `exit` returns to the menu; headscale keeps running; it also works without a data disk, for recovery.
@@ -142,8 +151,9 @@ First version. Nothing has been released yet, so everything below is new.
 - Releases with a version number come from a pushed tag `vX.Y.Z` on `main`: all targets are built and tested, and the
   release carries its section of this file. A tag off `main`, without that section, or a build with a headscale
   pre-release is refused.
-- Build and test of all targets for every pull request, and weekly against the newest OpenWrt and headscale 0.29.x.
-  These builds publish nothing.
+- Build and test of all targets for every pull request and every push to the `headscale-0.30` development branch, and
+  weekly against the newest OpenWrt and headscale 0.30.x. These builds publish nothing, and CI refuses to publish a
+  release built with a headscale pre-release. Nothing built from `headscale-0.30` is published.
 - Release notes generated from the conventional-commit subjects since the previous release, grouped by type, plus
   OpenWrt/headscale version changes. When `main` was squashed since the previous release, they link to the comparison
   instead of listing commits.
@@ -154,7 +164,8 @@ First version. Nothing has been released yet, so everything below is new.
   menu, root shell) driven by `scripts/serial-console.py`.
 
 - Tests that run the image's own programs without booting it: image contents and IPv6 address selection
-  (`scripts/check-image.sh`), the log, backup and restore, and dynamic DNS against a simulated provider.
+  (`scripts/check-image.sh`), the log, backup and restore, dynamic DNS against a simulated provider, and
+  (`scripts/config-test.sh`) the config template and headscale's first start on a new data disk.
 
 #### Documentation
 
