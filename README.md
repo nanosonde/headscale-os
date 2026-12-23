@@ -9,8 +9,8 @@
 
 > [!WARNING]
 > **Development branch `headscale-0.30`: not for production.** It adapts headscale-os to the upcoming
-> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-alpha.1) series, which is still in
-> pre-release (alpha). Builds of this branch use the newest 0.30 pre-release, and CI publishes nothing built from
+> [headscale 0.30.x](https://github.com/juanfont/headscale/releases/tag/v0.30.0-beta.1) series, which is still in
+> pre-release (beta). Builds of this branch use the newest 0.30 pre-release, and CI publishes nothing built from
 > it, not even a pre-release. Once headscale 0.30 is stable, the branch is merged into
 > [`main`](https://github.com/nanosonde/headscale-os/tree/main) (headscale 0.29.x).
 
@@ -67,7 +67,7 @@ and headscale 0.30.x, to find breakage upstream early. These builds publish noth
 
 ```sh
 scripts/docker-build.sh x86_64          # or armsr-armv8; needs Docker only
-OPENWRT_VERSION=25.12.6 HEADSCALE_VERSION=0.30.0-alpha.1 scripts/docker-build.sh x86_64
+OPENWRT_VERSION=25.12.7 HEADSCALE_VERSION=0.30.0-beta.1 scripts/docker-build.sh x86_64
 KEYMAP=us scripts/docker-build.sh x86_64   # US console layout instead of the German default
 scripts/docker-build.sh --run scripts/check-image.sh x86_64   # static checks; also log-test.sh, backup-test.sh, ddns-test.sh, config-test.sh
 scripts/qemu-smoketest.sh x86_64        # needs qemu-system-x86_64, mkfs.ext4, ssh
